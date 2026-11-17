@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Nguyễn Trọng Hà. All rights reserved.
+// Project: BVĐKKH - Remote
+// Author: Nguyễn Trọng Hà
+
 //! WebRTC transport for RustDesk streams.
 //!
 //! # Bumping the webrtc crate
@@ -28,6 +32,7 @@ use webrtc::api::APIBuilder;
 use webrtc::data::data_channel::DataChannel as DetachedDataChannel;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::ice::mdns::MulticastDnsMode;
+use webrtc::ice::network_type::NetworkType;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::ice_transport::ice_candidate_type::RTCIceCandidateType;
 use webrtc::ice_transport::ice_server::RTCIceServer;
@@ -73,6 +78,7 @@ pub struct WebRTCStream {
     send_timeout: u64,
     // Built with Relay-only ICE policy (force_relay): every selected pair goes through TURN.
     relay_only: bool,
+    lan_only: bool,
     // Detached data channel, cached after the first `detach()` so send/recv do not re-lock and
     // re-fetch it per message. Shared across clones; `detach()` is idempotent.
     detached: Arc<Mutex<Option<Arc<DetachedDataChannel>>>>,
@@ -245,6 +251,7 @@ impl Clone for WebRTCStream {
             session_key: self.session_key.clone(),
             send_timeout: self.send_timeout,
             relay_only: self.relay_only,
+            lan_only: self.lan_only,
             detached: self.detached.clone(),
             send_gate: self.send_gate.clone(),
             recv_state: self.recv_state.clone(),
@@ -574,11 +581,24 @@ impl WebRTCStream {
         force_relay: bool,
         ms_timeout: u64,
     ) -> ResultType<Self> {
+        Self::new_with_policy(remote_endpoint, force_relay, false, ms_timeout).await
+    }
+
+    pub async fn new_lan(remote_endpoint: &str, ms_timeout: u64) -> ResultType<Self> {
+        Self::new_with_policy(remote_endpoint, false, true, ms_timeout).await
+    }
+
+    async fn new_with_policy(
+        remote_endpoint: &str,
+        force_relay: bool,
+        lan_only: bool,
+        ms_timeout: u64,
+    ) -> ResultType<Self> {
         let Some(rt) = WEBRTC_RT.as_ref() else {
             return Err(anyhow::anyhow!("WebRTC I/O runtime unavailable"));
         };
         let remote_endpoint = remote_endpoint.to_owned();
-        rt.spawn(Self::new_inner(remote_endpoint, force_relay, ms_timeout))
+        rt.spawn(Self::new_inner(remote_endpoint, force_relay, lan_only, ms_timeout))
             .await
             .map_err(|err| anyhow::anyhow!("WebRTC setup task failed: {}", err))??
             .into_inner()
@@ -588,6 +608,7 @@ impl WebRTCStream {
     async fn new_inner(
         remote_endpoint: String,
         force_relay: bool,
+        lan_only: bool,
         ms_timeout: u64,
     ) -> ResultType<NewStreamHandoff> {
         // The endpoint contains a Base64-encoded SDP with host addresses and live ICE
@@ -598,13 +619,15 @@ impl WebRTCStream {
         );
         let remote_offer = if remote_endpoint.is_empty() {
             "".into()
+        } else if lan_only {
+            Self::lan_description(&remote_endpoint, RTCSdpType::Offer)?
         } else {
             Self::get_remote_offer(&remote_endpoint)?
         };
 
         let mut key = Self::get_key_for_sdp_json(&remote_offer)?;
         let start_local_offer = remote_offer.is_empty();
-        if !key.is_empty() {
+        if !lan_only && !key.is_empty() {
             // Claim inside the lock: `close_if_abandoned` commits under it too, so this hit
             // either registers in time to call that close off, or finds the entry already rejected.
             let cached = {
@@ -632,7 +655,12 @@ impl WebRTCStream {
         // Create a SettingEngine and enable Detach
         let mut s = SettingEngine::default();
         s.detach_data_channels();
-        s.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
+        if lan_only {
+            s.set_network_types(vec![NetworkType::Udp4, NetworkType::Udp6]);
+            s.set_ice_multicast_dns_mode(MulticastDnsMode::QueryOnly);
+        } else {
+            s.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
+        }
         // Answerer only: `remote_endpoint` is empty when this side is the offerer. The
         // desktop controller keeps the crate default so it stays an unchanged comparison
         // point while the persistence experiment runs on the controlled side.
@@ -642,10 +670,14 @@ impl WebRTCStream {
         // fe80::/10 can only be bound together with a scope id, which `IpAddr` cannot carry, so
         // gathering one never yields a candidate - only a failed bind and a warning per address.
         // Spelled out because `is_unicast_link_local` is not stable on our MSRV.
-        s.set_ip_filter(Box::new(|ip: IpAddr| match ip {
-            IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 != 0xfe80,
-            IpAddr::V4(_) => true,
-        }));
+        if lan_only {
+            s.set_ip_filter(Box::new(Self::is_lan_candidate_ip));
+        } else {
+            s.set_ip_filter(Box::new(|ip: IpAddr| match ip {
+                IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 != 0xfe80,
+                IpAddr::V4(_) => true,
+            }));
+        }
 
         // KCP's nc=1 profile by default, with the same opt-in to a congestion window as
         // `allow-kcp-congestion-control`, for the reason given at `get_kcp_cc_enabled`. Set per
@@ -657,7 +689,11 @@ impl WebRTCStream {
 
         // Prepare the configuration, get ICE servers from config
         let config = RTCConfiguration {
-            ice_servers: Self::get_ice_servers(),
+            ice_servers: if lan_only {
+                Vec::new()
+            } else {
+                Self::get_ice_servers()
+            },
             ice_transport_policy: if force_relay {
                 RTCIceTransportPolicy::Relay
             } else {
@@ -879,7 +915,7 @@ impl WebRTCStream {
         // Only the UDP leg has a ceiling, and which leg carries this is the rendezvous server's
         // to decide, so this reports rather than refuses: over a TCP/WS route a larger endpoint is
         // delivered fine, and failing here would cost WebRTC for no reason.
-        if local_endpoint.len() > Self::UDP_ENDPOINT_BUDGET {
+        if !lan_only && local_endpoint.len() > Self::UDP_ENDPOINT_BUDGET {
             log::warn!(
                 "WebRTC endpoint is {} bytes, over the {} byte UDP budget; a peer reached over UDP \
                  may never receive it",
@@ -897,6 +933,7 @@ impl WebRTCStream {
             session_key: key.clone(),
             send_timeout: ms_timeout,
             relay_only: force_relay,
+            lan_only,
             detached: Arc::new(Mutex::new(None)),
             send_gate: Arc::new(Semaphore::new(1)),
             recv_state: Arc::new(Mutex::new(RecvState::default())),
@@ -907,6 +944,11 @@ impl WebRTCStream {
             disconnected,
             max_recv_message: Arc::new(AtomicUsize::new(MAX_RECV_MESSAGE)),
         };
+        // Fingerprints identify certificates, which can be reused by a browser across sessions.
+        // An authenticated LAN upgrade owns its peer connection exclusively.
+        if lan_only {
+            return Ok(NewStreamHandoff::claim(webrtc_stream));
+        }
         // Insert into the session cache, but never `await pc.close()` while holding this lock:
         // `close()` fires the peer-connection-state handler inline, which itself locks SESSIONS,
         // self-deadlocking the whole process. Resolve any duplicate off-lock.
@@ -954,7 +996,11 @@ impl WebRTCStream {
         let Some(local_desc) = self.pc.local_description().await else {
             return Err(anyhow::anyhow!("Local desc is not set"));
         };
-        Self::encode_endpoint(local_desc.sdp_type, &local_desc.sdp, self.relay_only)
+        let endpoint = Self::encode_endpoint(local_desc.sdp_type, &local_desc.sdp, self.relay_only)?;
+        if self.lan_only && endpoint.len() > Self::LAN_ENDPOINT_LIMIT {
+            return Err(anyhow::anyhow!("LAN WebRTC description is too large"));
+        }
+        Ok(endpoint)
     }
 
     /// The offer/answer exactly as it was created, for callers that signal candidates via
@@ -1043,11 +1089,66 @@ impl WebRTCStream {
 
     #[inline]
     pub async fn set_remote_endpoint(&self, endpoint: &str) -> ResultType<()> {
-        let offer = Self::get_remote_offer(endpoint)?;
+        let offer = if self.lan_only {
+            Self::lan_description(endpoint, RTCSdpType::Answer)?
+        } else {
+            Self::get_remote_offer(endpoint)?
+        };
         log::debug!("WebRTC set remote sdp ({} bytes)", offer.len());
         let sdp = serde_json::from_str::<RTCSessionDescription>(&offer)?;
         self.pc.set_remote_description(sdp).await?;
         Ok(())
+    }
+
+    fn is_lan_candidate_ip(ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(ip) => ip.is_private(),
+            IpAddr::V6(ip) => ip.segments()[0] & 0xfe00 == 0xfc00,
+        }
+    }
+
+    const LAN_ENDPOINT_LIMIT: usize = 32 * 1024;
+
+    fn lan_description(endpoint: &str, expected: RTCSdpType) -> ResultType<String> {
+        if endpoint.len() > Self::LAN_ENDPOINT_LIMIT {
+            return Err(anyhow::anyhow!("LAN WebRTC description is too large"));
+        }
+        let json = Self::get_remote_offer(endpoint)?;
+        let mut description: RTCSessionDescription = serde_json::from_str(&json)?;
+        if description.sdp_type != expected {
+            return Err(anyhow::anyhow!("Unexpected LAN WebRTC description type"));
+        }
+        let mut has_host_udp = false;
+        let mut filtered = String::with_capacity(description.sdp.len());
+        for line in description.sdp.lines() {
+            if line.starts_with("a=candidate:") {
+                if !Self::is_lan_candidate(line) {
+                    continue;
+                }
+                has_host_udp = true;
+            }
+            filtered.push_str(line);
+            filtered.push_str("\r\n");
+        }
+        if !has_host_udp {
+            return Err(anyhow::anyhow!("No LAN UDP candidates in WebRTC description"));
+        }
+        description.sdp = filtered;
+        Ok(serde_json::to_string(&description)?)
+    }
+
+    fn is_lan_candidate(line: &str) -> bool {
+        let fields: Vec<_> = line.split_ascii_whitespace().collect();
+        let [_, _, protocol, _, address, _, "typ", "host", ..] = fields.as_slice() else {
+            return false;
+        };
+        protocol.eq_ignore_ascii_case("udp")
+            && address.parse().map(Self::is_lan_candidate_ip).unwrap_or_else(|_| {
+                address.strip_suffix(".local").is_some_and(|label| {
+                    !label.is_empty()
+                        && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                })
+            })
     }
 
     /// DTLS certificate fingerprint of the local description (this endpoint's own cert).
@@ -1247,6 +1348,10 @@ impl WebRTCStream {
         // Callers invoke set_key only after the controller has bound the DTLS fingerprint to the
         // verified peer identity (or the controlled side has completed the matching handshake).
         // Mark peer-verified so is_secured() matches TCP's post-key-exchange meaning.
+        self.mark_authenticated();
+    }
+
+    pub fn mark_authenticated(&self) {
         self.peer_verified.store(true, Ordering::Release);
     }
 
@@ -1546,10 +1651,27 @@ mod tests {
     use std::{collections::HashMap, sync::Arc, time::Duration};
     use tokio::sync::Barrier;
     use tokio::time::timeout;
+    use webrtc::peer_connection::sdp::sdp_type::RTCSdpType;
     use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 
     async fn new_test_stream() -> WebRTCStream {
         WebRTCStream::new("", false, 10000).await.unwrap()
+    }
+
+    #[test]
+    fn lan_offer_keeps_only_udp_host_candidates() {
+        let lines = [
+            "a=candidate:1 1 UDP 123 10.0.2.1 1234 typ host",
+            "a=candidate:2 1 udp 123 browser-session.local 1234 typ host",
+            "a=candidate:3 1 TCP 123 10.0.2.1 9 typ host tcptype active",
+            "a=candidate:4 1 UDP 123 8.8.8.8 1234 typ host",
+        ];
+        let endpoint = WebRTCStream::encode_endpoint(RTCSdpType::Offer, &lines.join("\r\n"), false)
+            .unwrap();
+        let json = WebRTCStream::lan_description(&endpoint, RTCSdpType::Offer).unwrap();
+        let description: RTCSessionDescription = serde_json::from_str(&json).unwrap();
+        assert_eq!(description.sdp.lines().collect::<Vec<_>>().as_slice(), &lines[..2]);
+        assert!(WebRTCStream::lan_description(&endpoint, RTCSdpType::Answer).is_err());
     }
 
     #[test]
@@ -2539,7 +2661,7 @@ IHR5cCBzcmZseCByYWRkciAwLjAuMC4wIHJwb3J0IDY0MDA4XHJcbmE9ZW5kLW9mLWNhbmRpZGF0ZXNc
         let builder = WEBRTC_RT
             .as_ref()
             .expect("WebRTC I/O runtime")
-            .spawn(WebRTCStream::new_inner(String::new(), false, 20000))
+            .spawn(WebRTCStream::new_inner(String::new(), false, false, 20000))
             .await
             .expect("setup task")
             .expect("offerer builds");
@@ -2579,7 +2701,7 @@ IHR5cCBzcmZseCByYWRkciAwLjAuMC4wIHJwb3J0IDY0MDA4XHJcbmE9ZW5kLW9mLWNhbmRpZGF0ZXNc
         let builder = WEBRTC_RT
             .as_ref()
             .expect("WebRTC I/O runtime")
-            .spawn(WebRTCStream::new_inner(String::new(), false, 20000))
+            .spawn(WebRTCStream::new_inner(String::new(), false, false, 20000))
             .await
             .expect("setup task")
             .expect("offerer builds");
