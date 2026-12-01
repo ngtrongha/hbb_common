@@ -581,34 +581,60 @@ impl WebRTCStream {
         force_relay: bool,
         ms_timeout: u64,
     ) -> ResultType<Self> {
-        Self::new_with_policy(remote_endpoint, force_relay, false, ms_timeout).await
+        Self::new_with_policy(remote_endpoint, force_relay, false, None, ms_timeout).await
     }
 
     pub async fn new_lan(remote_endpoint: &str, ms_timeout: u64) -> ResultType<Self> {
-        Self::new_with_policy(remote_endpoint, false, true, ms_timeout).await
+        Self::new_lan_for(remote_endpoint, None, ms_timeout).await
+    }
+
+    pub async fn new_lan_for(
+        remote_endpoint: &str,
+        preferred_local_ip: Option<IpAddr>,
+        ms_timeout: u64,
+    ) -> ResultType<Self> {
+        Self::new_with_policy(remote_endpoint, false, true, preferred_local_ip, ms_timeout).await
     }
 
     async fn new_with_policy(
         remote_endpoint: &str,
         force_relay: bool,
         lan_only: bool,
+        preferred_local_ip: Option<IpAddr>,
         ms_timeout: u64,
     ) -> ResultType<Self> {
         let Some(rt) = WEBRTC_RT.as_ref() else {
             return Err(anyhow::anyhow!("WebRTC I/O runtime unavailable"));
         };
         let remote_endpoint = remote_endpoint.to_owned();
-        rt.spawn(Self::new_inner(remote_endpoint, force_relay, lan_only, ms_timeout))
+        rt.spawn(Self::new_inner_with_ip(
+            remote_endpoint,
+            force_relay,
+            lan_only,
+            preferred_local_ip,
+            ms_timeout,
+        ))
             .await
             .map_err(|err| anyhow::anyhow!("WebRTC setup task failed: {}", err))??
             .into_inner()
             .ok_or_else(|| anyhow::anyhow!("WebRTC setup handoff was empty"))
     }
 
+    #[cfg(test)]
     async fn new_inner(
         remote_endpoint: String,
         force_relay: bool,
         lan_only: bool,
+        ms_timeout: u64,
+    ) -> ResultType<NewStreamHandoff> {
+        Self::new_inner_with_ip(remote_endpoint, force_relay, lan_only, None, ms_timeout).await
+    }
+
+    async fn new_inner_with_ip(
+        remote_endpoint: String,
+        force_relay: bool,
+        lan_only: bool,
+        preferred_local_ip: Option<IpAddr>,
         ms_timeout: u64,
     ) -> ResultType<NewStreamHandoff> {
         // The endpoint contains a Base64-encoded SDP with host addresses and live ICE
@@ -658,6 +684,7 @@ impl WebRTCStream {
         if lan_only {
             s.set_network_types(vec![NetworkType::Udp4, NetworkType::Udp6]);
             s.set_ice_multicast_dns_mode(MulticastDnsMode::QueryOnly);
+            s.set_interface_filter(Box::new(Self::is_lan_candidate_interface));
         } else {
             s.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
         }
@@ -671,11 +698,16 @@ impl WebRTCStream {
         // gathering one never yields a candidate - only a failed bind and a warning per address.
         // Spelled out because `is_unicast_link_local` is not stable on our MSRV.
         if lan_only {
-            s.set_ip_filter(Box::new(Self::is_lan_candidate_ip));
+            let preferred_lan_ip = preferred_local_ip
+                .map(Self::normalize_lan_ip)
+                .filter(|ip| Self::is_lan_candidate_ip(*ip));
+            s.set_ip_filter(Box::new(move |ip: IpAddr| {
+                Self::matches_lan_ip_filter(ip, preferred_lan_ip)
+            }));
         } else {
             s.set_ip_filter(Box::new(|ip: IpAddr| match ip {
                 IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 != 0xfe80,
-                IpAddr::V4(_) => true,
+                IpAddr::V4(v4) => !v4.is_link_local(),
             }));
         }
 
@@ -1100,11 +1132,53 @@ impl WebRTCStream {
         Ok(())
     }
 
-    fn is_lan_candidate_ip(ip: IpAddr) -> bool {
+    fn normalize_lan_ip(ip: IpAddr) -> IpAddr {
         match ip {
+            IpAddr::V6(v6) => {
+                let s = v6.segments();
+                if s[0..5] == [0, 0, 0, 0, 0] && s[5] == 0xffff {
+                    IpAddr::V4(Ipv4Addr::new(
+                        (s[6] >> 8) as u8,
+                        (s[6] & 0xff) as u8,
+                        (s[7] >> 8) as u8,
+                        (s[7] & 0xff) as u8,
+                    ))
+                } else {
+                    IpAddr::V6(v6)
+                }
+            }
+            IpAddr::V4(v4) => IpAddr::V4(v4),
+        }
+    }
+
+    fn is_lan_candidate_ip(ip: IpAddr) -> bool {
+        match Self::normalize_lan_ip(ip) {
             IpAddr::V4(ip) => ip.is_private(),
             IpAddr::V6(ip) => ip.segments()[0] & 0xfe00 == 0xfc00,
         }
+    }
+
+    fn matches_lan_ip_filter(ip: IpAddr, preferred_lan_ip: Option<IpAddr>) -> bool {
+        let ip = Self::normalize_lan_ip(ip);
+        if let Some(preferred) = preferred_lan_ip {
+            ip == preferred
+        } else {
+            Self::is_lan_candidate_ip(ip)
+        }
+    }
+
+    fn is_lan_candidate_interface(name: &str) -> bool {
+        let lower = name.trim().to_ascii_lowercase();
+        !(lower.starts_with("vethernet (default switch")
+            || lower.starts_with("vethernet (wsl")
+            || lower.starts_with("docker")
+            || lower.starts_with("br-")
+            || lower.starts_with("veth")
+            || lower.starts_with("vmnet")
+            || lower.starts_with("vboxnet")
+            || lower.starts_with("virbr")
+            || lower.contains("virtualbox host-only")
+            || lower.contains("bluetooth"))
     }
 
     const LAN_ENDPOINT_LIMIT: usize = 32 * 1024;
@@ -1201,6 +1275,14 @@ impl WebRTCStream {
         let pair = pair.to_string();
         let remote = pair.split(" <-> ").nth(1)?;
         Some(remote.split_whitespace().nth(3)?.matches(':').count() > 1)
+    }
+
+    pub async fn selected_candidate_pair(&self) -> Option<String> {
+        let dtls = self.pc.sctp().transport();
+        dtls.ice_transport()
+            .get_selected_candidate_pair()
+            .await
+            .map(|pair| pair.to_string())
     }
 
     #[inline]
@@ -1672,6 +1754,35 @@ mod tests {
         let description: RTCSessionDescription = serde_json::from_str(&json).unwrap();
         assert_eq!(description.sdp.lines().collect::<Vec<_>>().as_slice(), &lines[..2]);
         assert!(WebRTCStream::lan_description(&endpoint, RTCSdpType::Answer).is_err());
+    }
+
+    #[test]
+    fn lan_filters_pin_preferred_ip_and_exclude_virtual_adapters() {
+        let lan_ip: std::net::IpAddr = "10.0.2.251".parse().unwrap();
+        let mapped_lan_ip: std::net::IpAddr = "::ffff:10.0.2.251".parse().unwrap();
+        let hyperv_ip: std::net::IpAddr = "172.25.192.1".parse().unwrap();
+        let apipa_ip: std::net::IpAddr = "169.254.55.79".parse().unwrap();
+        let public_ip: std::net::IpAddr = "8.8.8.8".parse().unwrap();
+
+        assert_eq!(WebRTCStream::normalize_lan_ip(mapped_lan_ip), lan_ip);
+        assert!(WebRTCStream::matches_lan_ip_filter(lan_ip, Some(lan_ip)));
+        assert!(WebRTCStream::matches_lan_ip_filter(mapped_lan_ip, Some(lan_ip)));
+        assert!(!WebRTCStream::matches_lan_ip_filter(hyperv_ip, Some(lan_ip)));
+        assert!(!WebRTCStream::matches_lan_ip_filter(apipa_ip, None));
+        assert!(!WebRTCStream::matches_lan_ip_filter(public_ip, None));
+        assert!(WebRTCStream::matches_lan_ip_filter(lan_ip, None));
+
+        assert!(!WebRTCStream::is_lan_candidate_interface("vEthernet (Default Switch)"));
+        assert!(!WebRTCStream::is_lan_candidate_interface("vEthernet (WSL (Hyper-V firewall))"));
+        assert!(!WebRTCStream::is_lan_candidate_interface("docker0"));
+        assert!(!WebRTCStream::is_lan_candidate_interface("br-rustdesk"));
+        assert!(!WebRTCStream::is_lan_candidate_interface("veth12345"));
+        assert!(!WebRTCStream::is_lan_candidate_interface("VMnet8"));
+        assert!(!WebRTCStream::is_lan_candidate_interface("VirtualBox Host-Only Network"));
+        assert!(WebRTCStream::is_lan_candidate_interface("Ethernet"));
+        assert!(WebRTCStream::is_lan_candidate_interface("Wi-Fi"));
+        assert!(WebRTCStream::is_lan_candidate_interface("eth0"));
+        assert!(WebRTCStream::is_lan_candidate_interface("{A1B2C3D4-E5F6-7890-ABCD-EF1234567890}"));
     }
 
     #[test]
