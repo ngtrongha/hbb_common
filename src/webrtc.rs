@@ -168,10 +168,10 @@ const MAX_RECV_MESSAGE: usize = crate::bytes_codec::MAX_FRAME_LENGTH;
 // millisecond, on a peer whose route to that one host was down. Two anycast, two unicast; the 443
 // entry is for networks that pass no other UDP port.
 static DEFAULT_ICE_SERVERS: [&str; 4] = [
-    "stun:stun.cloudflare.com:3478",
     "stun:stun.l.google.com:19302",
-    "stun:stun.antisip.com:3478",
+    "stun:stun1.l.google.com:19302",
     "stun:stun.nextcloud.com:443",
+    "stun:stun.cloudflare.com:3478",
 ];
 
 lazy_static::lazy_static! {
@@ -596,10 +596,33 @@ impl WebRTCStream {
         Self::new_with_policy(remote_endpoint, false, true, preferred_local_ip, ms_timeout).await
     }
 
+    pub async fn new_wan_upgrade(remote_endpoint: &str, ms_timeout: u64) -> ResultType<Self> {
+        Self::new_with_policy_ex(remote_endpoint, false, false, true, None, ms_timeout).await
+    }
+
     async fn new_with_policy(
         remote_endpoint: &str,
         force_relay: bool,
         lan_only: bool,
+        preferred_local_ip: Option<IpAddr>,
+        ms_timeout: u64,
+    ) -> ResultType<Self> {
+        Self::new_with_policy_ex(
+            remote_endpoint,
+            force_relay,
+            lan_only,
+            lan_only,
+            preferred_local_ip,
+            ms_timeout,
+        )
+        .await
+    }
+
+    async fn new_with_policy_ex(
+        remote_endpoint: &str,
+        force_relay: bool,
+        lan_only: bool,
+        bypass_cache: bool,
         preferred_local_ip: Option<IpAddr>,
         ms_timeout: u64,
     ) -> ResultType<Self> {
@@ -611,6 +634,7 @@ impl WebRTCStream {
             remote_endpoint,
             force_relay,
             lan_only,
+            bypass_cache,
             preferred_local_ip,
             ms_timeout,
         ))
@@ -627,13 +651,22 @@ impl WebRTCStream {
         lan_only: bool,
         ms_timeout: u64,
     ) -> ResultType<NewStreamHandoff> {
-        Self::new_inner_with_ip(remote_endpoint, force_relay, lan_only, None, ms_timeout).await
+        Self::new_inner_with_ip(
+            remote_endpoint,
+            force_relay,
+            lan_only,
+            lan_only,
+            None,
+            ms_timeout,
+        )
+        .await
     }
 
     async fn new_inner_with_ip(
         remote_endpoint: String,
         force_relay: bool,
         lan_only: bool,
+        bypass_cache: bool,
         preferred_local_ip: Option<IpAddr>,
         ms_timeout: u64,
     ) -> ResultType<NewStreamHandoff> {
@@ -653,7 +686,7 @@ impl WebRTCStream {
 
         let mut key = Self::get_key_for_sdp_json(&remote_offer)?;
         let start_local_offer = remote_offer.is_empty();
-        if !lan_only && !key.is_empty() {
+        if !bypass_cache && !key.is_empty() {
             // Claim inside the lock: `close_if_abandoned` commits under it too, so this hit
             // either registers in time to call that close off, or finds the entry already rejected.
             let cached = {
@@ -681,10 +714,10 @@ impl WebRTCStream {
         // Create a SettingEngine and enable Detach
         let mut s = SettingEngine::default();
         s.detach_data_channels();
+        s.set_interface_filter(Box::new(Self::is_lan_candidate_interface));
         if lan_only {
             s.set_network_types(vec![NetworkType::Udp4, NetworkType::Udp6]);
             s.set_ice_multicast_dns_mode(MulticastDnsMode::QueryOnly);
-            s.set_interface_filter(Box::new(Self::is_lan_candidate_interface));
         } else {
             s.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
         }
@@ -977,8 +1010,8 @@ impl WebRTCStream {
             max_recv_message: Arc::new(AtomicUsize::new(MAX_RECV_MESSAGE)),
         };
         // Fingerprints identify certificates, which can be reused by a browser across sessions.
-        // An authenticated LAN upgrade owns its peer connection exclusively.
-        if lan_only {
+        // An authenticated in-band upgrade owns its peer connection exclusively.
+        if bypass_cache {
             return Ok(NewStreamHandoff::claim(webrtc_stream));
         }
         // Insert into the session cache, but never `await pc.close()` while holding this lock:
@@ -3073,5 +3106,20 @@ IHR5cCBzcmZseCByYWRkciAwLjAuMC4wIHJwb3J0IDY0MDA4XHJcbmE9ZW5kLW9mLWNhbmRpZGF0ZXNc
         timeout(Duration::from_secs(40), connect)
             .await
             .expect("concurrent WebRTC sends did not complete in time");
+    }
+
+    #[tokio::test]
+    async fn test_default_ice_servers_exclude_dead_antisip_and_wan_upgrade_bypasses_cache() {
+        assert!(
+            !DEFAULT_ICE_SERVERS.iter().any(|s| s.contains("antisip")),
+            "dead STUN server must stay removed"
+        );
+        assert_eq!(DEFAULT_ICE_SERVERS[0], "stun:stun.l.google.com:19302");
+
+        let stream = WebRTCStream::new_wan_upgrade("", 5000).await.unwrap();
+        let key = stream.session_key().to_owned();
+        assert!(!key.is_empty());
+        assert!(!SESSIONS.lock().await.contains_key(&WebRTCStream::cache_key(&key, true)));
+        stream.close().await;
     }
 }

@@ -163,6 +163,20 @@ impl Stream {
         }
     }
 
+    #[inline]
+    pub fn is_websocket(&self) -> bool {
+        matches!(self, Stream::WebSocket(_))
+    }
+
+    #[inline]
+    pub async fn send_ws_ping(&mut self) -> ResultType<()> {
+        match self {
+            Stream::WebSocket(ws) => ws.send_ping().await,
+            #[allow(unreachable_patterns)]
+            _ => Ok(()),
+        }
+    }
+
     /// Close the underlying WebRTC peer connection if this is a WebRTC stream; no-op otherwise.
     /// A WebRTC pc is kept alive by the global session cache and its cleanup handler only fires on
     /// a terminal ICE state, so it must be closed explicitly at session end. TCP/WebSocket streams

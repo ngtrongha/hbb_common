@@ -199,7 +199,7 @@ impl WsFramedStream {
             .await??
             .map(Either::Right)
         } else {
-            let disable_nagle = false;
+            let disable_nagle = true;
             timeout(
                 Duration::from_millis(ms_timeout),
                 connect_async_tls_with_config(request, ws_config, disable_nagle, connector),
@@ -383,6 +383,20 @@ impl WsFramedStream {
 
     pub async fn send_bytes(&mut self, bytes: Bytes) -> ResultType<()> {
         let msg = WsMessage::Binary(bytes);
+        if self.send_timeout > 0 {
+            timeout(
+                Duration::from_millis(self.send_timeout),
+                self.stream.send(msg),
+            )
+            .await??
+        } else {
+            self.stream.send(msg).await?
+        };
+        Ok(())
+    }
+
+    pub async fn send_ping(&mut self) -> ResultType<()> {
+        let msg = WsMessage::Ping(Bytes::new());
         if self.send_timeout > 0 {
             timeout(
                 Duration::from_millis(self.send_timeout),
@@ -820,5 +834,18 @@ mod tests {
             ),
             Err(_) => panic!("next() hung on a fragmented message over the cap"),
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_send_ping_delivers_ping_frame() {
+        let (mut ws, server_tcp) = ws_loopback().await;
+        let mut server = WebSocketStream::from_raw_socket(server_tcp, Role::Server, None).await;
+        ws.send_ping().await.unwrap();
+        let frame = timeout(Duration::from_secs(5), server.next())
+            .await
+            .expect("server timed out waiting for WebSocket Ping")
+            .expect("server stream ended")
+            .expect("server read error");
+        assert!(matches!(frame, WsMessage::Ping(_)), "expected Ping frame, got {:?}", frame);
     }
 }
